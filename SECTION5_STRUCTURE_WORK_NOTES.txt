@@ -1,0 +1,13 @@
+SaharaFlow Project Management – Section 5 Update
+
+Structure Work fields:
+- Description: required.
+- Fabrication Cost: optional; defaults to zero when omitted.
+- Installation Cost: optional; defaults to zero when omitted.
+- Transportation Cost: optional; defaults to zero when omitted.
+- Vendor / Contractor Details: optional; may be left blank.
+- Work Date, attachment reference, and remarks: optional.
+
+At least one positive structure-work cost (fabrication, installation, or transportation) is required so that empty zero-value entries are not created. Total is the sum of the entered cost values only.
+
+No database schema change is required. Existing database and historical structure work records are preserved.

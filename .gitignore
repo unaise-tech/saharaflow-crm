@@ -1,0 +1,26 @@
+# Dependencies (reinstall reproducibly with npm ci)
+node_modules/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local database and backup data (kept in deployment backups, not source control)
+data/
+backups/
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm
+*.bak
+*.backup
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,24 @@
+SaharaFlow Project Management – Section 6: Labour Management
+
+Added:
+- Labour entries per project using Daily Rate × Days or Fixed Amount.
+- Staff assignment from existing active users; contractor name is supported when the worker is not an internal staff user.
+- Work type, description, work location, work date and remarks.
+- Daily amount = number of days × daily rate (stored in paise with rounding).
+- Fixed method stores the entered fixed amount.
+- Staff-wise/contractor-wise entry count and labour cost summary.
+- Labour total contributes to Project Actual Cost through the existing project financial summary.
+- Labour remains separate from Base Incentive and Additional Incentive.
+- Closed projects reject new labour records.
+- Backend validation checks project status, active staff references, method, days, rates, amounts and date format.
+
+Database:
+- No new table or schema migration is required; uses the existing project_labour table.
+- Existing SQLite database is not included in this ZIP and must be preserved.
+
+Checks:
+- node --check server.js: passed
+- inline frontend JavaScript syntax: passed
+- PM migration SQL applied to a temporary copy of the supplied original SQLite DB: passed
+- staff-wise summary query against the migrated schema: passed
+- Full live HTTP/API regression with the Windows native better-sqlite3 binary: not performed in this environment.
