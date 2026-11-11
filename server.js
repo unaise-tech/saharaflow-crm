@@ -813,6 +813,7 @@ CREATE TABLE IF NOT EXISTS sales_work_assignments (
 const userColumns = db.prepare('PRAGMA table_info(users)').all().map(c=>c.name);
 if (!userColumns.includes('must_change_password')) db.exec('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0');
 if (!userColumns.includes('password_version')) db.exec('ALTER TABLE users ADD COLUMN password_version INTEGER NOT NULL DEFAULT 0');
+if (!userColumns.includes('is_demo')) db.exec('ALTER TABLE users ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0');
 db.exec(`CREATE TABLE IF NOT EXISTS password_audit_log (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  actor_user_id INTEGER,
@@ -827,10 +828,14 @@ const roles = { admin: 3, manager: 2, staff: 1 };
 const OWNER_USER_ID = 2;
 // The designated System Administrator account is intentionally excluded from operational staff selection.
 const SYSTEM_ADMIN_USER_ID = 1;
+// Global operational staff-selector policy: active Admin, Manager and Staff accounts are selectable,
+// except protected System Administrator accounts, including legacy duplicate-name accounts.
+const OPERATIONAL_USER_SELECTOR_WHERE = "active=1 AND role IN ('admin','manager','staff') AND id<>1 AND lower(trim(name))<>'system administrator'";
 const isOwnerAccount = user => Number(user?.id) === OWNER_USER_ID;
-const isAdminAccount = user => ['admin','manager'].includes(user?.role) || isOwnerAccount(user);
+const isDemoAccount = user => Number(user?.is_demo) === 1;
+const isAdminAccount = user => ['admin','manager'].includes(user?.role) || isOwnerAccount(user) || isDemoAccount(user);
 const hasStaffPrivileges = user => user?.role === 'staff' || isOwnerAccount(user);
-const hasProjectManagementAccess = user => ['admin','manager'].includes(user?.role) || isOwnerAccount(user);
+const hasProjectManagementAccess = user => ['admin','manager'].includes(user?.role) || isOwnerAccount(user) || isDemoAccount(user);
 // SaharaFlow Project Management v1 additive migration. Existing CRM tables are untouched.
 db.exec(`
 CREATE TABLE IF NOT EXISTS pm_schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -1008,7 +1013,7 @@ function auth(req,res,next) {
   try {
     if (!token) throw new Error('missing');
     req.user = jwt.verify(token, JWT_SECRET);
-    const u = db.prepare('SELECT id,name,email,role,active,must_change_password,password_version FROM users WHERE id=?').get(req.user.id);
+    const u = db.prepare('SELECT id,name,email,role,active,is_demo,must_change_password,password_version FROM users WHERE id=?').get(req.user.id);
     if (!u || !u.active) return res.status(401).json({error:'Account disabled'});
     req.user = u; next();
   } catch { return res.status(401).json({error:'Authentication required'}); }
@@ -1018,9 +1023,12 @@ function requireRole(minRole) {
   // Staff remains outside management-only routes; the owner account keeps its combined privileges.
   return (req,res,next) => {
     const managementUser = isAdminAccount(req.user);
-    const allowed = minRole === 'admin' || minRole === 'manager'
-      ? managementUser
-      : (roles[req.user.role] >= roles[minRole] || isOwnerAccount(req.user));
+    // Demo administrators can manage operational modules, but never access the admin control plane.
+    const allowed = isDemoAccount(req.user)
+      ? minRole !== 'admin'
+      : (minRole === 'admin' || minRole === 'manager'
+          ? managementUser
+          : (roles[req.user.role] >= roles[minRole] || isOwnerAccount(req.user)));
     return allowed ? next() : res.status(403).json({error:'Insufficient permissions'});
   };
 }
@@ -1069,7 +1077,7 @@ function beneficiaryIds(table,id){
 function setLeadBeneficiaries(table,id,ids,actor,reason='Lead beneficiary selection updated',allowApproved=false){
  const unique=[...new Set((ids||[]).map(Number))].filter(Number.isInteger).sort((a,b)=>a-b);
  if(unique.length>20)throw new Error('Select no more than 20 beneficiary staff members.');
- const valid=unique.length?db.prepare(`SELECT id FROM users WHERE active=1 AND role IN ('admin','manager','staff') AND id<>${SYSTEM_ADMIN_USER_ID} AND id IN (${unique.map(()=>'?').join(',')})`).all(...unique).map(x=>x.id):[];
+ const valid=unique.length?db.prepare(`SELECT id FROM users WHERE ${OPERATIONAL_USER_SELECTOR_WHERE} AND id IN (${unique.map(()=>'?').join(',')})`).all(...unique).map(x=>x.id):[];
  if(valid.length!==unique.length)throw new Error('One or more selected staff accounts are invalid or inactive.');
  const old=beneficiaryIds(table,id);
  const inc=db.prepare('SELECT * FROM incentives WHERE lead_type=? AND lead_id=?').get(table,id);
@@ -1103,7 +1111,7 @@ function syncIncentive(table,id,actor){
  let ids=beneficiaryIds(table,id);
  // Accounts may be deactivated or change role after migration. Exclude stale links safely.
  if(ids.length){
-  const validNow=db.prepare(`SELECT id FROM users WHERE active=1 AND role IN ('admin','manager','staff') AND id<>${SYSTEM_ADMIN_USER_ID} AND id IN (${ids.map(()=>'?').join(',')})`).all(...ids).map(x=>x.id);
+  const validNow=db.prepare(`SELECT id FROM users WHERE ${OPERATIONAL_USER_SELECTOR_WHERE} AND id IN (${ids.map(()=>'?').join(',')})`).all(...ids).map(x=>x.id);
   const invalid=ids.filter(sid=>!validNow.includes(sid));
   if(invalid.length){
    db.prepare(`DELETE FROM lead_beneficiaries WHERE lead_type=? AND lead_id=? AND staff_user_id IN (${invalid.map(()=>'?').join(',')})`).run(table,id,...invalid);
@@ -1165,7 +1173,11 @@ function syncIncentive(table,id,actor){
  return db.prepare('SELECT * FROM incentives WHERE id=?').get(row.id);
 }
 
-function requireIncentiveAdmin(req,res,next){if(!isAdminAccount(req.user))return res.status(403).json({error:'Admin access required'});next()}
+function requireIncentiveAdmin(req,res,next){
+ if(isDemoAccount(req.user))return res.status(403).json({error:'Demo accounts cannot access incentive administration.'});
+ if(!isAdminAccount(req.user))return res.status(403).json({error:'Admin access required'});
+ next();
+}
 function isIncentiveBeneficiary(user,incentiveId){
  const id=Number(incentiveId);
  return !!db.prepare('SELECT 1 FROM incentive_allocations WHERE incentive_id=? AND staff_user_id=? AND active=1').get(id,user.id)
@@ -1528,9 +1540,9 @@ app.put('/api/quotation/items/:id',auth,requireRole('manager'),(req,res)=>{
  }catch(e){res.status(400).json({error:e.message})}
 });
 
-app.get('/api/incentives/staff-options',auth,(req,res)=>{
+app.get('/api/incentives/staff-options',auth,requireIncentiveAdmin,(req,res)=>{
  if(!['admin','manager'].includes(req.user.role)&&!isOwnerAccount(req.user))return res.status(403).json({error:'Permission denied'});
- res.json(db.prepare("SELECT id,name,email,role FROM users WHERE active=1 AND role IN ('admin','manager','staff') AND id<>1 ORDER BY name").all());
+ res.json(db.prepare(`SELECT id,name,email,role FROM users WHERE ${OPERATIONAL_USER_SELECTOR_WHERE} ORDER BY name`).all());
 });
 app.get('/api/incentives/settings',auth,requireIncentiveAdmin,(req,res)=>{
  res.json(db.prepare('SELECT s.*,u.name updated_by_name FROM incentive_settings s LEFT JOIN users u ON u.id=s.updated_by WHERE s.id=1').get());
@@ -1643,7 +1655,7 @@ app.post('/api/incentives/projects/:type/:id/payments/:paymentId/status',auth,re
  audit(req.user,'customer_payment_status_changed',table,id);res.json({ok:true,incentive:inc});
 });
 app.get('/api/incentives',auth,(req,res)=>{
- const admin=isAdminAccount(req.user)&&req.query.scope!=='mine';
+ const admin=isAdminAccount(req.user)&&!isDemoAccount(req.user)&&req.query.scope!=='mine';
  const masters=db.prepare(admin?'SELECT * FROM incentives ORDER BY id DESC':'SELECT * FROM incentives WHERE id IN (SELECT incentive_id FROM incentive_allocations WHERE staff_user_id=? AND active=1) ORDER BY id DESC').all(...(admin?[]:[req.user.id]));
  const rows=[];
  for(const i of masters){
@@ -1713,7 +1725,7 @@ app.get('/api/incentives/:id/audit',auth,(req,res)=>{
  const row=db.prepare('SELECT id,staff_user_id FROM incentives WHERE id=?').get(Number(req.params.id));
  if(!row)return res.status(404).json({error:'Not found'});
  const ownsAllocation=!!db.prepare('SELECT 1 FROM incentive_allocations WHERE incentive_id=? AND staff_user_id=?').get(Number(req.params.id),req.user.id);
- if(!isAdminAccount(req.user)&&row.staff_user_id!==req.user.id&&!ownsAllocation)return res.status(403).json({error:'Permission denied'});
+ if((!isAdminAccount(req.user)||isDemoAccount(req.user))&&row.staff_user_id!==req.user.id&&!ownsAllocation)return res.status(403).json({error:'Permission denied'});
  res.json(db.prepare('SELECT a.*,u.name performed_by_name FROM incentive_audit a LEFT JOIN users u ON u.id=a.performed_by WHERE a.incentive_id=? ORDER BY a.id DESC').all(Number(req.params.id)));
 });
 app.get('/api/incentives/closings',auth,requireIncentiveAdmin,(req,res)=>res.json(db.prepare('SELECT id,month,year,total_calculated_paise,total_approved_paise,total_paid_paise,total_pending_paise,total_additional_paise,total_combined_approved_paise,total_combined_paid_paise,total_combined_pending_paise,closed_by,closed_at,status FROM incentive_monthly_closings ORDER BY year DESC,month DESC').all()));
@@ -1757,20 +1769,26 @@ app.post('/api/auth/login', (req,res) => {
     : db.prepare('SELECT * FROM users WHERE lower(email)=lower(?) AND active=1').get(loginIdentifier);
   if (!user || !bcrypt.compareSync(String(password||''), user.password_hash))
     return res.status(401).json({error:'Invalid User ID or password'});
-  if(login_type==='admin' && user.role!=='admin' && !isOwnerAccount(user))return res.status(403).json({error:'This account is not authorized for Admin Login. Use Staff Login.'});
-  if(login_type==='staff' && user.role==='admin' && !isOwnerAccount(user))return res.status(403).json({error:'Administrator accounts must use Admin Login.'});
+  if(login_type==='admin' && user.role!=='admin' && !isOwnerAccount(user) && !isDemoAccount(user))return res.status(403).json({error:'This account is not authorized for Admin Login. Use Staff Login.'});
+  if(login_type==='staff' && user.role==='admin' && !isOwnerAccount(user) && !isDemoAccount(user))return res.status(403).json({error:'Administrator accounts must use Admin Login.'});
   const token = jwt.sign({id:user.id}, JWT_SECRET, {expiresIn:'12h'});
-  res.json({token, user:{id:user.id,user_id:user.id,name:user.name,email:user.email,role:user.role,roles:isOwnerAccount(user)?['admin','staff']:[user.role],is_owner:isOwnerAccount(user)}});
+  res.json({token, user:{id:user.id,user_id:user.id,name:user.name,email:user.email,role:user.role,roles:isOwnerAccount(user)?['admin','staff']:[user.role],is_owner:isOwnerAccount(user),is_demo:isDemoAccount(user)}});
 });
 
 
 // Password policy: 8-32 chars, upper/lowercase, number, symbol, no whitespace, weak-password denylist.
 const WEAK_PASSWORDS=new Set(['12345678','password','password@123','qwerty123','Password@123'.toLowerCase(),'admin123','admin@123','welcome123']);
-function validNewPassword(p){
- return typeof p==='string' && p.length>=8 && p.length<=32 && !/\\s/.test(p) &&
- /[a-z]/.test(p) && /[A-Z]/.test(p) && /[0-9]/.test(p) &&
- /[^A-Za-z0-9]/.test(p) && !WEAK_PASSWORDS.has(p.toLowerCase());
+function newPasswordError(p){
+ if(typeof p!=='string' || p.length<8 || p.length>32) return 'Password must be 8–32 characters.';
+ if(/\s/.test(p)) return 'Password must not contain spaces.';
+ if(!/[a-z]/.test(p)) return 'Password must include at least one lowercase letter.';
+ if(!/[A-Z]/.test(p)) return 'Password must include at least one uppercase letter.';
+ if(!/[0-9]/.test(p)) return 'Password must include at least one number.';
+ if(!/[^A-Za-z0-9]/.test(p)) return 'Password must include at least one special character (for example ! or @).';
+ if(WEAK_PASSWORDS.has(p.toLowerCase())) return 'Choose a stronger password; this password is too common.';
+ return '';
 }
+function validNewPassword(p){ return !newPasswordError(p); }
 function passwordAudit(actor,target,action,role){db.prepare('INSERT INTO password_audit_log(actor_user_id,target_user_id,target_role,action) VALUES(?,?,?,?)').run(actor.id,target.id,role,action);audit(actor,action,'passwords',target.id);}
 app.post('/api/auth/password/change',auth,(req,res)=>{
  const current=String(req.body?.current_password||''), next=String(req.body?.new_password||''), confirm=String(req.body?.confirm_password||'');
@@ -1853,7 +1871,7 @@ app.post('/api/projects',(req,res)=>{try{const b=req.body||{},name=String(b.name
  const year=new Date().getFullYear(),seq=Number(db.prepare("SELECT COALESCE(MAX(CAST(substr(project_code,10) AS INTEGER)),0)+1 n FROM projects WHERE project_code LIKE ?").get(`SHP-${year}-%`).n),code=`SHP-${year}-${String(seq).padStart(4,'0')}`;
  const result=db.prepare(`INSERT INTO projects(project_code,name,project_type,customer_name,contact_person,phone,location,description,project_value_paise,estimated_material_paise,estimated_structure_paise,estimated_labour_paise,estimated_expenses_paise,start_date,expected_completion_date,project_manager_id,assigned_staff_json,status,material_mode,source_module,source_id,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(code,name,type,customer,String(b.contact_person||''),String(b.phone||''),String(b.location||''),String(b.description||''),paise(b.project_value),paise(b.estimated_material),paise(b.estimated_structure),paise(b.estimated_labour),paise(b.estimated_expenses),b.start_date||null,b.expected_completion_date||null,b.project_manager_id?Number(b.project_manager_id):null,JSON.stringify(Array.isArray(b.assigned_staff)?b.assigned_staff:[]),'Planning',type==='Solar Installation'?'consolidated':(b.material_mode==='itemized'?'itemized':'consolidated'),sourceModule,sourceId,req.user.id,req.user.id);
  const id=result.lastInsertRowid;pmLog(id,'project_created',null,{code,name,type},b.duplicate_reason,req.user);if(sourceModule&&sourceId)db.prepare('INSERT INTO project_source_links(project_id,source_module,source_id,allow_multiple_reason,created_by) VALUES(?,?,?,?,?)').run(id,sourceModule,sourceId,b.duplicate_reason||null,req.user.id);audit(req.user,'create','projects',id);res.status(201).json({id,project_code:code});}catch(e){res.status(400).json({error:e.message})}});
-app.get('/api/projects/staff-options',auth,(req,res)=>res.json(db.prepare("SELECT id,name,email,role FROM users WHERE active=1 AND role IN ('admin','manager','staff') AND id NOT IN (?,?) ORDER BY name").all(SYSTEM_ADMIN_USER_ID,OWNER_USER_ID)));
+app.get('/api/projects/staff-options',auth,(req,res)=>res.json(db.prepare(`SELECT id,name,email,role FROM users WHERE ${OPERATIONAL_USER_SELECTOR_WHERE} ORDER BY name`).all()));
 app.post('/api/projects/from-lead',(req,res)=>{try{const b=req.body||{},module=b.source_module,id=Number(b.source_id);if(!['leads','solar_leads','documentation'].includes(module)||!id)return res.status(400).json({error:'Valid source module and ID are required.'});let lead;if(module==='leads')lead=db.prepare('SELECT * FROM leads WHERE id=?').get(id);else if(module==='solar_leads')lead=db.prepare('SELECT * FROM solar_leads WHERE id=?').get(id);else lead=db.prepare('SELECT d.*,s.customer_name,s.phone,s.location,s.value,s.assigned_to,s.notes FROM solar_documentation d JOIN solar_leads s ON s.id=d.solar_lead_id WHERE d.id=?').get(id);if(!lead)return res.status(404).json({error:'Source record not found.'});const existing=db.prepare('SELECT project_code FROM projects WHERE source_module=? AND source_id=?').get(module,id);if(existing&&!b.allow_duplicate)return res.status(409).json({error:`This source is already linked to ${existing.project_code}.`});if(existing&&!String(b.duplicate_reason||'').trim())return res.status(400).json({error:'A reason is required for duplicate project creation.'});const year=new Date().getFullYear(),seq=Number(db.prepare("SELECT COALESCE(MAX(CAST(substr(project_code,10) AS INTEGER)),0)+1 n FROM projects WHERE project_code LIKE ?").get(`SHP-${year}-%`).n),code=`SHP-${year}-${String(seq).padStart(4,'0')}`,type=b.project_type||(module==='leads'?'Other':'Solar Installation'),name=String(b.name||`${lead.customer_name} Project`);const r=db.prepare(`INSERT INTO projects(project_code,name,project_type,customer_name,phone,location,description,project_value_paise,source_module,source_id,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(code,name,type,lead.customer_name,lead.phone||'',lead.location||lead.address||'',lead.notes||'',paise(lead.value),module,id,req.user.id,req.user.id);db.prepare('INSERT INTO project_source_links(project_id,source_module,source_id,allow_multiple_reason,created_by) VALUES(?,?,?,?,?)').run(r.lastInsertRowid,module,id,b.duplicate_reason||null,req.user.id);pmLog(r.lastInsertRowid,'project_created_from_source',null,{module,id},b.duplicate_reason,req.user);res.status(201).json({id:r.lastInsertRowid,project_code:code})}catch(e){res.status(400).json({error:e.message})}});
 
 app.get('/api/projects/:id/revenue',(req,res)=>{
@@ -1970,14 +1988,14 @@ app.post('/api/projects/:id/labour',(req,res)=>{try{
  let staffIds=Array.isArray(b.staff_user_ids)?b.staff_user_ids.map(Number):[];if(!staffIds.length&&b.staff_user_id)staffIds=[Number(b.staff_user_id)];staffIds=[...new Set(staffIds)];
  if(!staffIds.length)return res.status(400).json({error:'Select at least one staff member.'});
  if(staffIds.some(x=>!Number.isInteger(x)||x<=0))return res.status(400).json({error:'Select valid staff members.'});
- const placeholders=staffIds.map(()=>'?').join(',');const active=db.prepare(`SELECT id FROM users WHERE active=1 AND role IN ('admin','manager','staff') AND id<>${SYSTEM_ADMIN_USER_ID} AND id IN (${placeholders})`).all(...staffIds).map(x=>x.id);if(active.length!==staffIds.length)return res.status(400).json({error:'One or more selected staff members are inactive or do not exist.'});
+ const placeholders=staffIds.map(()=>'?').join(',');const active=db.prepare(`SELECT id FROM users WHERE ${OPERATIONAL_USER_SELECTOR_WHERE} AND id IN (${placeholders})`).all(...staffIds).map(x=>x.id);if(active.length!==staffIds.length)return res.status(400).json({error:'One or more selected staff members are inactive or do not exist.'});
  let days=null,rate=null,fixed=null,amount=0,allocations=[];const count=staffIds.length;
  if(method==='daily'){days=Number(b.days);rate=paise(b.daily_rate);if(!Number.isFinite(days)||days<=0||!Number.isSafeInteger(rate)||rate<0)return res.status(400).json({error:'Daily Rate must be non-negative and Number of Days must be positive.'});amount=Math.round(rate*count*days);const perStaff=Math.round(rate*days);allocations=staffIds.map((staff_user_id)=>({staff_user_id,allocated_amount_paise:perStaff}));}
  else{fixed=paise(b.fixed_amount);if(!Number.isSafeInteger(fixed)||fixed<0)return res.status(400).json({error:'Fixed labour amount must be a valid non-negative amount.'});amount=fixed;const base=Math.floor(amount/count),rem=amount-base*count;allocations=staffIds.map((staff_user_id,i)=>({staff_user_id,allocated_amount_paise:base+(i<rem?1:0)}));}
  if(b.work_date&&!/^\d{4}-\d{2}-\d{2}$/.test(String(b.work_date)))return res.status(400).json({error:'Work date must use YYYY-MM-DD format.'});
  const tx=db.transaction(()=>{const r=db.prepare('INSERT INTO project_labour(project_id,staff_user_id,contractor,work_type,description,work_location,method,days,daily_rate_paise,fixed_amount_paise,amount_paise,work_date,remarks,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(p.id,staffIds[0],null,String(b.work_type||'').trim()||null,description,String(b.work_location||'').trim()||null,method,days,rate,fixed,amount,b.work_date||null,String(b.remarks||'').trim()||null,req.user.id);const add=db.prepare('INSERT INTO project_labour_staff(labour_id,staff_user_id,allocated_amount_paise) VALUES(?,?,?)');allocations.forEach(x=>add.run(r.lastInsertRowid,x.staff_user_id,x.allocated_amount_paise));pmLog(p.id,'labour_added',null,{id:r.lastInsertRowid,method,amount_paise:amount,staff_user_ids:staffIds,staff_count:count,days},null,req.user);return r.lastInsertRowid;});const labourId=tx();res.status(201).json({id:labourId,amount_paise:amount,method,staff_count:count,days});
  }catch(e){res.status(400).json({error:e.message})}});
-app.put('/api/projects/labour/:labourId',(req,res)=>{try{const b=req.body||{},old=db.prepare('SELECT * FROM project_labour WHERE id=?').get(Number(req.params.labourId));if(!old)return res.status(404).json({error:'Labour entry not found.'});const p=pmProject(old.project_id);if(p.closed_at||old.reversed)return res.status(409).json({error:'Closed or reversed labour entries cannot be edited.'});const method=String(b.method||old.method);if(method!=='daily')return res.status(400).json({error:'Only daily rate labour entries can be edited here.'});const staffIds=Array.isArray(b.staff_user_ids)?[...new Set(b.staff_user_ids.map(Number))]:db.prepare('SELECT staff_user_id FROM project_labour_staff WHERE labour_id=?').all(old.id).map(x=>x.staff_user_id);if(!staffIds.length||staffIds.some(x=>!Number.isInteger(x)||x<=0))return res.status(400).json({error:'Select at least one valid staff member.'});const ids=staffIds.map(()=>'?').join(',');const active=db.prepare(`SELECT id FROM users WHERE active=1 AND role IN ('admin','manager','staff') AND id<>${SYSTEM_ADMIN_USER_ID} AND id IN (${ids})`).all(...staffIds);if(active.length!==staffIds.length)return res.status(400).json({error:'One or more staff members are unavailable.'});const days=Number(b.days??old.days),rate=paise(b.daily_rate??Number(old.daily_rate_paise||0)/100);if(!Number.isFinite(days)||days<=0||!Number.isSafeInteger(rate)||rate<0)return res.status(400).json({error:'Daily Rate must be non-negative and Days must be positive.'});const amount=Math.round(rate*staffIds.length*days),perStaff=Math.round(rate*days);const tx=db.transaction(()=>{db.prepare('UPDATE project_labour SET staff_user_id=?,days=?,daily_rate_paise=?,amount_paise=?,description=?,work_type=?,work_location=?,work_date=?,remarks=? WHERE id=?').run(staffIds[0],days,rate,amount,String(b.description??old.description),b.work_type??old.work_type,b.work_location??old.work_location,b.work_date??old.work_date,b.remarks??old.remarks,old.id);db.prepare('DELETE FROM project_labour_staff WHERE labour_id=?').run(old.id);const add=db.prepare('INSERT INTO project_labour_staff(labour_id,staff_user_id,allocated_amount_paise) VALUES(?,?,?)');staffIds.forEach(id=>add.run(old.id,id,perStaff));pmLog(p.id,'labour_updated',old,{id:old.id,amount_paise:amount,staff_user_ids:staffIds,days},null,req.user)});tx();res.json({ok:true,amount_paise:amount,staff_count:staffIds.length});}catch(e){res.status(400).json({error:e.message})}});
+app.put('/api/projects/labour/:labourId',(req,res)=>{try{const b=req.body||{},old=db.prepare('SELECT * FROM project_labour WHERE id=?').get(Number(req.params.labourId));if(!old)return res.status(404).json({error:'Labour entry not found.'});const p=pmProject(old.project_id);if(p.closed_at||old.reversed)return res.status(409).json({error:'Closed or reversed labour entries cannot be edited.'});const method=String(b.method||old.method);if(method!=='daily')return res.status(400).json({error:'Only daily rate labour entries can be edited here.'});const staffIds=Array.isArray(b.staff_user_ids)?[...new Set(b.staff_user_ids.map(Number))]:db.prepare('SELECT staff_user_id FROM project_labour_staff WHERE labour_id=?').all(old.id).map(x=>x.staff_user_id);if(!staffIds.length||staffIds.some(x=>!Number.isInteger(x)||x<=0))return res.status(400).json({error:'Select at least one valid staff member.'});const ids=staffIds.map(()=>'?').join(',');const active=db.prepare(`SELECT id FROM users WHERE ${OPERATIONAL_USER_SELECTOR_WHERE} AND id IN (${ids})`).all(...staffIds);if(active.length!==staffIds.length)return res.status(400).json({error:'One or more staff members are unavailable.'});const days=Number(b.days??old.days),rate=paise(b.daily_rate??Number(old.daily_rate_paise||0)/100);if(!Number.isFinite(days)||days<=0||!Number.isSafeInteger(rate)||rate<0)return res.status(400).json({error:'Daily Rate must be non-negative and Days must be positive.'});const amount=Math.round(rate*staffIds.length*days),perStaff=Math.round(rate*days);const tx=db.transaction(()=>{db.prepare('UPDATE project_labour SET staff_user_id=?,days=?,daily_rate_paise=?,amount_paise=?,description=?,work_type=?,work_location=?,work_date=?,remarks=? WHERE id=?').run(staffIds[0],days,rate,amount,String(b.description??old.description),b.work_type??old.work_type,b.work_location??old.work_location,b.work_date??old.work_date,b.remarks??old.remarks,old.id);db.prepare('DELETE FROM project_labour_staff WHERE labour_id=?').run(old.id);const add=db.prepare('INSERT INTO project_labour_staff(labour_id,staff_user_id,allocated_amount_paise) VALUES(?,?,?)');staffIds.forEach(id=>add.run(old.id,id,perStaff));pmLog(p.id,'labour_updated',old,{id:old.id,amount_paise:amount,staff_user_ids:staffIds,days},null,req.user)});tx();res.json({ok:true,amount_paise:amount,staff_count:staffIds.length});}catch(e){res.status(400).json({error:e.message})}});
 app.post('/api/projects/labour/:labourId/reverse',(req,res)=>{try{const old=db.prepare('SELECT * FROM project_labour WHERE id=?').get(Number(req.params.labourId));if(!old)return res.status(404).json({error:'Labour entry not found.'});const p=pmProject(old.project_id);if(p.closed_at)return res.status(409).json({error:'Closed project labour cannot be reversed.'});if(old.reversed)return res.status(409).json({error:'Labour entry is already reversed.'});const reason=String(req.body?.reason||'').trim();if(!reason)return res.status(400).json({error:'A reversal reason is required.'});const tx=db.transaction(()=>{db.prepare('UPDATE project_labour SET reversed=1 WHERE id=?').run(old.id);pmLog(p.id,'labour_reversed',old,{id:old.id,amount_paise:old.amount_paise},reason,req.user)});tx();res.json({ok:true});}catch(e){res.status(400).json({error:e.message})}});
 app.post('/api/projects/:id/expenses',(req,res)=>{const p=pmProject(req.params.id),b=req.body||{};if(!p)return res.status(404).json({error:'Project not found.'});const amount=paise(b.amount);if(!String(b.description||'').trim()||amount<0)return res.status(400).json({error:'Expense description and valid amount are required.'});const r=db.prepare('INSERT INTO project_expenses(project_id,category,description,expense_date,amount_paise,paid_to,payment_method,payment_status,remarks,created_by) VALUES(?,?,?,?,?,?,?,?,?,?)').run(p.id,b.category||'Miscellaneous',b.description,b.expense_date||null,amount,b.paid_to||null,b.payment_method||null,b.payment_status||'Pending',b.remarks||null,req.user.id);pmLog(p.id,'expense_added',null,{id:r.lastInsertRowid,amount},null,req.user);res.status(201).json({id:r.lastInsertRowid})});
 app.put('/api/projects/expenses/:expenseId',(req,res)=>{try{const old=db.prepare('SELECT * FROM project_expenses WHERE id=?').get(Number(req.params.expenseId));if(!old)return res.status(404).json({error:'Expense not found.'});const p=pmProject(old.project_id),b=req.body||{};if(p.closed_at)return res.status(409).json({error:'Closed project expenses cannot be edited.'});if(old.reversed)return res.status(409).json({error:'Reversed expenses cannot be edited.'});const amount=paise(b.amount);if(!String(b.description||'').trim()||!Number.isFinite(amount)||amount<0)return res.status(400).json({error:'Expense description and valid amount are required.'});const tx=db.transaction(()=>{db.prepare('UPDATE project_expenses SET category=?,description=?,expense_date=?,amount_paise=?,paid_to=?,payment_method=?,payment_status=?,receipt=?,remarks=? WHERE id=?').run(b.category||'Miscellaneous',String(b.description).trim(),b.expense_date||null,amount,b.paid_to||null,b.payment_method||null,b.payment_status||'Pending',b.receipt||null,b.remarks||null,old.id);pmLog(p.id,'expense_updated',old,{id:old.id,amount_paise:amount,category:b.category||'Miscellaneous'},null,req.user)});tx();res.json({ok:true});}catch(e){res.status(400).json({error:e.message})}});
@@ -2013,8 +2031,8 @@ app.put('/api/auth/profile',auth,(req,res)=>{
  const email=String(req.body?.email??'').trim().toLowerCase();
  const phone=String(req.body?.phone??'').trim();
  if(name.length<2||name.length>100)return res.status(400).json({error:'Full name must be 2–100 characters.'});
- if(email.length>160||!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email))return res.status(400).json({error:'Enter a valid email address.'});
- if(phone.length>25|| (phone && !/^[+0-9()\\-\\s]{7,25}$/.test(phone)))return res.status(400).json({error:'Enter a valid phone number.'});
+ if(email.length>160||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return res.status(400).json({error:'Enter a valid email address.'});
+ if(phone.length>25|| (phone && !/^[+0-9()\-\s]{7,25}$/.test(phone)))return res.status(400).json({error:'Enter a valid phone number.'});
  const current=db.prepare('SELECT id,email FROM users WHERE id=? AND active=1').get(req.user.id);
  if(!current)return res.status(401).json({error:'Account unavailable.'});
  const duplicate=db.prepare('SELECT id FROM users WHERE lower(email)=lower(?) AND id<>?').get(email,current.id);
@@ -2094,31 +2112,37 @@ app.post('/api/notifications/read-all',auth,(req,res)=>{
  res.json({ok:true});
 });
 app.get('/api/auth/users', auth, requireRole('admin'), (req,res) => {
- const rows=db.prepare(`SELECT u.id,u.name,u.email,u.role,u.active,u.created_at,COALESCE((SELECT s.id FROM staff s WHERE s.user_id=u.id ORDER BY s.id DESC LIMIT 1),(SELECT s.id FROM staff s WHERE lower(trim(COALESCE(s.email,'')))=lower(trim(u.email)) ORDER BY s.id DESC LIMIT 1)) staff_id FROM users u ORDER BY u.id DESC`).all();
+ const rows=db.prepare(`SELECT u.id,u.name,u.email,u.role,u.active,u.is_demo,u.created_at,COALESCE((SELECT s.id FROM staff s WHERE s.user_id=u.id ORDER BY s.id DESC LIMIT 1),(SELECT s.id FROM staff s WHERE lower(trim(COALESCE(s.email,'')))=lower(trim(u.email)) ORDER BY s.id DESC LIMIT 1)) staff_id FROM users u ORDER BY u.id DESC`).all();
  res.json(rows.map(u=>({...u,permissions:Object.fromEntries(permissionModules.map(m=>[m,Object.fromEntries(['view','create','edit','delete'].map(a=>[a,can({user:{...u}},m,a)]))]))})));
 });
 app.post('/api/auth/users', auth, requireRole('admin'), (req,res) => {
  const {name,email,password,role='staff'} = req.body || {};
- if (!name || !email || !validNewPassword(password) || !roles[role]) return res.status(400).json({error:'Name, valid role, email and a strong password (8–32 characters) required'});
+ const isDemoRole=role==='demo';
+ if (!String(name||'').trim()) return res.status(400).json({error:'Full name is required.'});
+ if (!String(email||'').trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) return res.status(400).json({error:'Enter a valid email address.'});
+ const passwordError=newPasswordError(password);
+ if(passwordError) return res.status(400).json({error:passwordError});
+ if(!roles[role]&&!isDemoRole) return res.status(400).json({error:'Select a valid account role.'});
  try {
   const created=db.transaction(()=>{
    const normalized=email.trim().toLowerCase();
-   const result=db.prepare('INSERT INTO users(name,email,password_hash,role) VALUES(?,?,?,?)').run(name.trim(),normalized,bcrypt.hashSync(password,12),role);
+   const result=db.prepare('INSERT INTO users(name,email,password_hash,role,is_demo) VALUES(?,?,?,?,?)').run(name.trim(),normalized,bcrypt.hashSync(password,12),isDemoRole?'manager':role,isDemoRole?1:0);
    const userId=Number(result.lastInsertRowid);
-   let profile=db.prepare("SELECT id FROM staff WHERE user_id IS NULL AND lower(trim(COALESCE(email,'')))=lower(?) ORDER BY CASE WHEN status='Active' THEN 0 ELSE 1 END,id LIMIT 1").get(normalized);
+   let profile=isDemoRole?null:db.prepare("SELECT id FROM staff WHERE user_id IS NULL AND lower(trim(COALESCE(email,'')))=lower(?) ORDER BY CASE WHEN status='Active' THEN 0 ELSE 1 END,id LIMIT 1").get(normalized);
+   if(isDemoRole) return {id:userId,staff_id:null};
    if(profile) db.prepare("UPDATE staff SET user_id=?,name=?,email=?,status='Active' WHERE id=?").run(userId,name.trim(),normalized,profile.id);
    else {const r=db.prepare("INSERT INTO staff(name,email,status,user_id) VALUES(?,?,'Active',?)").run(name.trim(),normalized,userId);profile={id:Number(r.lastInsertRowid)};}
    return {id:userId,staff_id:profile.id};
   })();
   audit(req.user,'create','users',created.id);
-  res.status(201).json({id:created.id,name,email:email.trim().toLowerCase(),role,staff_id:created.staff_id});
+  res.status(201).json({id:created.id,name,email:email.trim().toLowerCase(),role:isDemoRole?'demo':role,is_demo:isDemoRole,staff_id:created.staff_id});
  } catch(e) {if(/UNIQUE constraint|already exists/i.test(e.message))return res.status(409).json({error:'Email already exists.'});res.status(400).json({error:e.message||'Unable to create user and staff profile.'});}
 });
 app.put('/api/auth/users/:id', auth, requireRole('admin'), (req,res) => {
  const id=Number(req.params.id),body=req.body||{}, target=db.prepare('SELECT * FROM users WHERE id=?').get(id);
  if(!target)return res.status(404).json({error:'User not found'});
  if(id===req.user.id && body.active===0)return res.status(400).json({error:'You cannot disable your own account'});
- const role=body.role||target.role;if(!roles[role])return res.status(400).json({error:'Invalid role'});
+ const role=body.role||target.role;if(!roles[role])return res.status(400).json({error:'Invalid role'});if(Number(target.is_demo)===1 && body.role && body.role!=='manager')return res.status(403).json({error:'Demo account role is protected.'});
  const nextActive=body.active===undefined?target.active:(body.active?1:0);
  const syncUser=db.transaction(()=>{
   db.prepare('UPDATE users SET role=?,active=? WHERE id=?').run(role,nextActive,id);
@@ -3064,7 +3088,7 @@ app.get('/api/incentives/additional/work-search',auth,requireIncentiveAdmin,(req
  res.json(rows.slice(0,100));
 });
 app.get('/api/incentives/additional/staff-options',auth,requireIncentiveAdmin,(req,res)=>{
- const users=db.prepare("SELECT id,name,email,role FROM users WHERE active=1 AND role IN ('admin','manager','staff') AND id<>1 ORDER BY name").all();
+ const users=db.prepare(`SELECT id,name,email,role FROM users WHERE ${OPERATIONAL_USER_SELECTOR_WHERE} ORDER BY name`).all();
  const staffCols=db.prepare('PRAGMA table_info(staff)').all().map(c=>c.name);
  const hasUserId=staffCols.includes('user_id');
  const mapped=users.map(u=>{
@@ -3077,7 +3101,7 @@ app.get('/api/incentives/additional/staff-options',auth,requireIncentiveAdmin,(r
  res.json(mapped);
 });
 app.get('/api/incentives/additional',auth,(req,res)=>{
- const admin=isAdminAccount(req.user)&&req.query.scope!=='mine';
+ const admin=isAdminAccount(req.user)&&!isDemoAccount(req.user)&&req.query.scope!=='mine';
  const masters=db.prepare(admin
   ?'SELECT * FROM additional_incentives ORDER BY id DESC'
   :'SELECT DISTINCT a.* FROM additional_incentives a JOIN additional_incentive_allocations x ON x.additional_incentive_id=a.id WHERE x.staff_user_id=? ORDER BY a.id DESC'
@@ -3172,8 +3196,8 @@ app.post('/api/incentives/additional/:id/payments',auth,requireIncentiveAdmin,(r
 });
 app.get('/api/incentives/additional/:id/audit',auth,(req,res)=>{
  const id=Number(req.params.id);
- if(!isAdminAccount(req.user)&&!db.prepare('SELECT 1 FROM additional_incentive_allocations WHERE additional_incentive_id=? AND staff_user_id=?').get(id,req.user.id))return res.status(403).json({error:'Permission denied'});
- const auditRows=isAdminAccount(req.user)
+ if((!isAdminAccount(req.user)||isDemoAccount(req.user))&&!db.prepare('SELECT 1 FROM additional_incentive_allocations WHERE additional_incentive_id=? AND staff_user_id=?').get(id,req.user.id))return res.status(403).json({error:'Permission denied'});
+ const auditRows=isAdminAccount(req.user)&&!isDemoAccount(req.user)
   ?db.prepare('SELECT a.*,u.name performed_by_name FROM additional_incentive_audit a LEFT JOIN users u ON u.id=a.performed_by WHERE a.additional_incentive_id=? ORDER BY a.id DESC').all(id)
   :db.prepare('SELECT a.*,u.name performed_by_name FROM additional_incentive_audit a LEFT JOIN users u ON u.id=a.performed_by WHERE a.additional_incentive_id=? AND a.staff_user_id=? ORDER BY a.id DESC').all(id,req.user.id);
  res.json(auditRows);
@@ -3186,7 +3210,7 @@ app.get('/api/incentives/additional/reports',auth,(req,res)=>{
  if(!(month>=1&&month<=12&&year>=2020&&year<=2100))return res.status(400).json({error:'Valid month and year are required.'});
  const records=db.prepare(`SELECT m.*,x.staff_user_id,x.additional_amount_paise,x.approved_paise,x.paid_paise,x.reason,u.name staff_name
   FROM additional_incentives m JOIN additional_incentive_allocations x ON x.additional_incentive_id=m.id JOIN users u ON u.id=x.staff_user_id
-  WHERE strftime('%m',m.created_at)=? AND strftime('%Y',m.created_at)=? ${isAdminAccount(req.user)?'':'AND x.staff_user_id=?'} ORDER BY m.id DESC,u.name`).all(...(isAdminAccount(req.user)?[String(month).padStart(2,'0'),String(year)]:[String(month).padStart(2,'0'),String(year),req.user.id]));
+  WHERE strftime('%m',m.created_at)=? AND strftime('%Y',m.created_at)=? ${isAdminAccount(req.user)&&!isDemoAccount(req.user)?'':'AND x.staff_user_id=?'} ORDER BY m.id DESC,u.name`).all(...(isAdminAccount(req.user)&&!isDemoAccount(req.user)?[String(month).padStart(2,'0'),String(year)]:[String(month).padStart(2,'0'),String(year),req.user.id]));
  const staffMap=new Map();
  for(const r of records){const x=staffMap.get(r.staff_user_id)||{staff_user_id:r.staff_user_id,staff_name:r.staff_name,calculated_paise:0,approved_paise:0,paid_paise:0,pending_paise:0};x.calculated_paise+=Number(r.additional_amount_paise||0);x.approved_paise+=Number(r.approved_paise||0);x.paid_paise+=Number(r.paid_paise||0);x.pending_paise+=Math.max(0,Number(r.approved_paise||0)-Number(r.paid_paise||0));staffMap.set(r.staff_user_id,x);}
  res.json({month,year,records,staff:[...staffMap.values()],totals:{calculated_paise:records.reduce((a,r)=>a+Number(r.additional_amount_paise||0),0),approved_paise:records.reduce((a,r)=>a+Number(r.approved_paise||0),0),paid_paise:records.reduce((a,r)=>a+Number(r.paid_paise||0),0),pending_paise:records.reduce((a,r)=>a+Math.max(0,Number(r.approved_paise||0)-Number(r.paid_paise||0),0),0)}});
