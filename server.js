@@ -1541,7 +1541,6 @@ app.put('/api/quotation/items/:id',auth,requireRole('manager'),(req,res)=>{
 });
 
 app.get('/api/incentives/staff-options',auth,requireIncentiveAdmin,(req,res)=>{
- if(!['admin','manager'].includes(req.user.role)&&!isOwnerAccount(req.user))return res.status(403).json({error:'Permission denied'});
  res.json(db.prepare(`SELECT id,name,email,role FROM users WHERE ${OPERATIONAL_USER_SELECTOR_WHERE} ORDER BY name`).all());
 });
 app.get('/api/incentives/settings',auth,requireIncentiveAdmin,(req,res)=>{
